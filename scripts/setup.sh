@@ -13,6 +13,9 @@
 
 set -e  # Exit on any error
 
+# Global variables
+IS_MACOS=false
+
 # Change to the script's directory (Villager-AI root)
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
@@ -69,6 +72,12 @@ check_root() {
 
 # Function to check sudo access
 check_sudo() {
+    # Skip sudo check on macOS for Homebrew (runs as user)
+    if [[ "$IS_MACOS" == true ]]; then
+        print_status "Running on macOS - Homebrew will be used (no sudo required for most operations)"
+        return 0
+    fi
+
     if ! sudo -n true 2>/dev/null; then
         print_warning "This script requires sudo privileges for system package installation"
         print_status "You may be prompted for your password"
@@ -77,44 +86,87 @@ check_sudo() {
 
 # Function to detect OS
 detect_os() {
-    if [[ -f /etc/os-release ]]; then
+    if [[ "$OSTYPE" == "darwin"* ]] || [[ "$(uname -s)" == "Darwin" ]]; then
+        OS="macOS"
+        VER=$(sw_vers -productVersion)
+        IS_MACOS=true
+    elif [[ -f /etc/os-release ]]; then
         . /etc/os-release
         OS=$NAME
         VER=$VERSION_ID
+        IS_MACOS=false
     else
         print_error "Cannot detect operating system"
         exit 1
     fi
-    
+
     print_status "Detected OS: $OS $VER"
+}
+
+# Function to install Homebrew (macOS)
+install_homebrew() {
+    if command_exists brew; then
+        print_success "Homebrew is already installed"
+        return 0
+    fi
+
+    print_status "Installing Homebrew..."
+    /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+
+    # Add Homebrew to PATH for Apple Silicon Macs
+    if [[ $(uname -m) == "arm64" ]]; then
+        echo 'eval "$(/opt/homebrew/bin/brew shellenv)"' >> ~/.zprofile
+        eval "$(/opt/homebrew/bin/brew shellenv)"
+    fi
+
+    print_success "Homebrew installed"
 }
 
 # Function to install system packages
 install_system_packages() {
     print_status "Installing system packages..."
-    
-    # Update package lists
-    print_status "Updating package lists..."
-    sudo apt update
-    
-    # Install essential packages
-    print_status "Installing essential packages..."
-    sudo apt install -y \
-        curl \
-        wget \
-        git \
-        unzip \
-        build-essential \
-        python3 \
-        python3-dev \
-        python3-pip \
-        python3-venv \
-        software-properties-common \
-        apt-transport-https \
-        ca-certificates \
-        gnupg \
-        lsb-release
-    
+
+    if [[ "$IS_MACOS" == true ]]; then
+        # macOS package installation
+        install_homebrew
+
+        print_status "Installing essential packages..."
+        brew install \
+            curl \
+            wget \
+            git \
+            unzip \
+            python@3 \
+            gnupg
+
+        # Ensure python3 is linked
+        brew link python@3
+
+    else
+        # Linux package installation
+        # Update package lists
+        print_status "Updating package lists..."
+        sudo apt update
+
+        # Install essential packages
+        print_status "Installing essential packages..."
+        sudo apt install -y \
+            curl \
+            wget \
+            git \
+            unzip \
+            build-essential \
+            python3 \
+            python3-dev \
+            python3-pip \
+            python3-venv \
+            software-properties-common \
+            apt-transport-https \
+            ca-certificates \
+            gnupg \
+            lsb-release
+    fi
+
     print_success "System packages installed"
 }
 
@@ -124,41 +176,82 @@ install_docker() {
         print_success "Docker is already installed"
         return 0
     fi
-    
+
     print_status "Installing Docker..."
-    
-    # Add Docker's official GPG key
-    sudo mkdir -p /etc/apt/keyrings
-    curl -fsSL https://download.docker.com/linux/ubuntu/gpg | sudo gpg --dearmor -o /etc/apt/keyrings/docker.gpg
-    
-    # Set up the repository
-    echo \
-        "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu \
-        $(lsb_release -cs) stable" | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
-    
-    # Install Docker Engine
-    sudo apt update
-    sudo apt install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
-    
-    # Add user to docker group
-    sudo usermod -aG docker $USER
-    
-    print_success "Docker installed successfully"
-    print_warning "You need to log out and back in for Docker group changes to take effect"
+
+    if [[ "$IS_MACOS" == true ]]; then
+        # macOS Docker installation
+        print_status "Installing Docker Desktop for Mac using Homebrew..."
+        brew install --cask docker
+
+        print_success "Docker Desktop installed successfully"
+        print_warning "Please start Docker Desktop from Applications folder"
+        print_warning "Waiting for Docker Desktop to start (this may take a minute)..."
+
+        # Wait for Docker to be ready
+        for i in {1..30}; do
+            if docker info >/dev/null 2>&1; then
+                print_success "Docker is running"
+                break
+            fi
+            if [ $i -eq 1 ]; then
+                print_status "Please ensure Docker Desktop is running..."
+                open -a Docker
+            fi
+            sleep 2
+        done
+
+    else
+        # Linux Docker installation
+        # Add Docker's official GPG key
+        sudo mkdir -p /etc/apt/keyrings
+        curl -fsSL https://download.docker.com/linux/ubuntu/gpg | sudo gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+
+        # Set up the repository
+        echo \
+            "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu \
+            $(lsb_release -cs) stable" | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+
+        # Install Docker Engine
+        sudo apt update
+        sudo apt install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+
+        # Add user to docker group
+        sudo usermod -aG docker $USER
+
+        print_success "Docker installed successfully"
+        print_warning "You need to log out and back in for Docker group changes to take effect"
+    fi
 }
 
 # Function to setup Kali Docker container (True Villager Architecture)
 setup_kali_container() {
     print_status "Setting up Kali Linux Docker container (True Villager Architecture)..."
-    
+
+    # Verify Docker is running
+    if ! docker info >/dev/null 2>&1; then
+        print_error "Docker is not running. Please start Docker and try again."
+        if [[ "$IS_MACOS" == true ]]; then
+            print_warning "Start Docker Desktop from Applications folder"
+        fi
+        exit 1
+    fi
+
     # Pull standard Kali image
     print_status "Pulling standard Kali Linux image..."
     docker pull kalilinux/kali-rolling
-    
+
     # Create workspace directory
     print_status "Creating workspace directory..."
-    mkdir -p /tmp/villager_workspace
-    
+    if [[ "$IS_MACOS" == true ]]; then
+        # Use user's temp directory on macOS for better compatibility
+        mkdir -p ~/villager_workspace
+        print_status "Workspace created at: ~/villager_workspace"
+    else
+        mkdir -p /tmp/villager_workspace
+        print_status "Workspace created at: /tmp/villager_workspace"
+    fi
+
     print_success "Kali Linux container setup complete (True Villager Architecture)"
     print_status "✅ Persistent SSH containers with 24-hour self-destruct"
     print_status "✅ Tools pre-installed in containers (no on-demand installation)"
@@ -171,24 +264,35 @@ install_ollama() {
         print_success "Ollama is already installed"
         return 0
     fi
-    
+
     print_status "Installing Ollama..."
-    
-    # Install Ollama
-    curl -fsSL https://ollama.ai/install.sh | sh
-    
-    # Start Ollama service
-    print_status "Starting Ollama service..."
-    ollama serve &
-    OLLAMA_PID=$!
-    
+
+    if [[ "$IS_MACOS" == true ]]; then
+        # Install Ollama on macOS
+        curl -fsSL https://ollama.ai/install.sh | sh
+
+        # On macOS, Ollama runs as an app, so we'll start it differently
+        print_status "Starting Ollama..."
+        ollama serve > /dev/null 2>&1 &
+        OLLAMA_PID=$!
+
+    else
+        # Install Ollama on Linux
+        curl -fsSL https://ollama.ai/install.sh | sh
+
+        # Start Ollama service
+        print_status "Starting Ollama service..."
+        ollama serve &
+        OLLAMA_PID=$!
+    fi
+
     # Wait for Ollama to start
     sleep 5
-    
+
     # Pull the AI model
     print_status "Downloading AI model (this may take a few minutes)..."
     ollama pull deepseek-r1-uncensored
-    
+
     print_success "Ollama installed and configured"
 }
 
@@ -288,7 +392,11 @@ display_final_instructions() {
     echo "   (Adds 150+ additional security tools)"
     echo ""
     echo "⚠️  Important Notes:"
-    echo "   • You may need to log out and back in for Docker group changes"
+    if [[ "$IS_MACOS" == true ]]; then
+        echo "   • Ensure Docker Desktop is running"
+    else
+        echo "   • You may need to log out and back in for Docker group changes"
+    fi
     echo "   • Configure MCP with cloud LLM (DeepSeek API recommended)"
     echo "   • All services are now running"
     echo "   • Kali container integration with security tools"
@@ -302,7 +410,11 @@ display_final_instructions() {
     echo "   • Check logs: tail -f logs/*.log"
     echo "   • Restart services: ./start_villager_proper.sh"
     echo "   • Run tests: ./tests/run_tests.sh"
-    echo "   • Docker issues: sudo systemctl status docker"
+    if [[ "$IS_MACOS" == true ]]; then
+        echo "   • Docker issues: Check Docker Desktop is running"
+    else
+        echo "   • Docker issues: sudo systemctl status docker"
+    fi
     echo ""
 }
 
@@ -316,8 +428,8 @@ main() {
     
     # Pre-flight checks
     check_root
-    check_sudo
     detect_os
+    check_sudo
     
     # Installation steps
     install_system_packages
